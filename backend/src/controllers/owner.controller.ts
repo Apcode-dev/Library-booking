@@ -2,7 +2,36 @@ import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import prisma from '../config/prisma';
 import { EmailService } from '../services/email.service';
-import { autoReconcileExpiredAttendance } from '../utils/attendance.reconcile';
+import { autoReconcileExpiredAttendance, getIstDateString } from '../utils/attendance.reconcile';
+
+async function resolveActorScope(req: Request): Promise<{
+  ownerId: string;
+  assignedLibraryId: string | null;
+  isManager: boolean;
+}> {
+  if (req.user?.role === 'MANAGER') {
+    const mgr = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: {
+        assignedLibraryId: true,
+        assignedLibrary: { select: { ownerId: true } },
+      },
+    });
+    if (!mgr?.assignedLibraryId || !mgr.assignedLibrary?.ownerId) {
+      throw new Error('NO_ASSIGNED_LIBRARY');
+    }
+    return {
+      ownerId: mgr.assignedLibrary.ownerId,
+      assignedLibraryId: mgr.assignedLibraryId,
+      isManager: true,
+    };
+  }
+  return {
+    ownerId: req.user!.id,
+    assignedLibraryId: null,
+    isManager: false,
+  };
+}
 
 export class OwnerController {
   /**
@@ -226,11 +255,15 @@ export class OwnerController {
    */
   static async getMyLibraries(req: Request, res: Response): Promise<void> {
     try {
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId } = await resolveActorScope(req);
       const now = new Date();
+      const todayIst = getIstDateString(now);
 
       const libraries = await prisma.library.findMany({
-        where: { ownerId },
+        where: {
+          ownerId,
+          ...(assignedLibraryId ? { id: assignedLibraryId } : {}),
+        },
         include: {
           seatZones: {
             include: {
@@ -238,10 +271,10 @@ export class OwnerController {
                 include: {
                   bookings: {
                     where: {
-                      status: { in: ['CONFIRMED', 'CHECKED_IN'] },
+                      status: { in: ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'] },
                     },
                     include: {
-                      user: { select: { name: true, email: true } },
+                      user: { select: { name: true, email: true, phone: true, avatar: true } },
                     },
                     orderBy: { createdAt: 'desc' },
                   },
@@ -252,6 +285,7 @@ export class OwnerController {
                     },
                   },
                 },
+                orderBy: { seatNumber: 'asc' },
               },
             },
           },
@@ -262,14 +296,18 @@ export class OwnerController {
         orderBy: { createdAt: 'desc' },
       });
 
-      const formatted = libraries.map((lib) => ({
-        ...lib,
-        photos: JSON.parse(lib.photos || '[]'),
-        facilities: JSON.parse(lib.facilities || '[]'),
-        seatZones: lib.seatZones.map((zone) => ({
+      const formatted = libraries.map((lib) => {
+        const formattedZones = lib.seatZones.map((zone) => ({
           ...zone,
           seats: zone.seats.map((seat) => {
-            const activeBooking = seat.bookings[0];
+            const validBookings = (seat.bookings || []).filter((b: any) => {
+              if (b.bookingType === 'MONTHLY' || b.bookingType === 'YEARLY') {
+                return !b.validUntil || new Date(b.validUntil) >= now;
+              }
+              return (b.date || '') >= todayIst || b.status === 'CHECKED_IN';
+            });
+            const activeBooking =
+              validBookings.find((b: any) => b.status === 'CHECKED_IN') || validBookings[0];
             const activeLock = seat.seatLocks[0];
 
             let computedStatus = 'AVAILABLE';
@@ -277,7 +315,7 @@ export class OwnerController {
               computedStatus = 'MAINTENANCE';
             } else if (activeBooking?.status === 'CHECKED_IN') {
               computedStatus = 'CHECKED_IN';
-            } else if (activeBooking?.status === 'CONFIRMED') {
+            } else if (activeBooking?.status === 'CONFIRMED' || activeBooking?.status === 'ACTIVE') {
               computedStatus = 'BOOKED';
             } else if (activeLock) {
               computedStatus = 'LOCKED';
@@ -295,47 +333,54 @@ export class OwnerController {
               libraryId: seat.libraryId,
               seatZoneId: seat.seatZoneId,
               status: computedStatus,
+              activeBookingId: activeBooking?.id || null,
               activeStudentName: activeBooking?.user?.name || null,
+              activeStudentPhone: activeBooking?.user?.phone || null,
+              activeStudentAvatar: activeBooking?.user?.avatar || null,
               activeBookingCode: activeBooking?.bookingCode || null,
+              activeBookingType: activeBooking?.bookingType || null,
+              activeSlotTime:
+                activeBooking?.startTime && activeBooking?.endTime
+                  ? `${activeBooking.startTime} - ${activeBooking.endTime}`
+                  : null,
             };
           }),
-        })),
-        categoryStats: (() => {
-          const allSeats = lib.seatZones.flatMap((z) =>
-            z.seats.map((seat) => {
-              const activeBooking = seat.bookings[0];
-              const activeLock = seat.seatLocks[0];
-              let computedStatus = 'AVAILABLE';
-              if (!seat.isAvailable) computedStatus = 'MAINTENANCE';
-              else if (activeBooking?.status === 'CHECKED_IN') computedStatus = 'CHECKED_IN';
-              else if (activeBooking?.status === 'CONFIRMED') computedStatus = 'BOOKED';
-              else if (activeLock) computedStatus = 'LOCKED';
-              return { ...seat, status: computedStatus };
-            })
-          );
+        }));
 
-          const getStats = (list: any[]) => ({
-            total: list.length,
-            available: list.filter((s) => s.status === 'AVAILABLE').length,
-            booked: list.filter((s) => s.status === 'BOOKED' || s.status === 'LOCKED').length,
-            occupied: list.filter((s) => s.status === 'CHECKED_IN').length,
-            maintenance: list.filter((s) => s.status === 'MAINTENANCE').length,
-          });
+        const flatSeats = formattedZones.flatMap((z) => z.seats);
+        const getStats = (list: any[]) => ({
+          total: list.length,
+          available: list.filter((s) => s.status === 'AVAILABLE').length,
+          booked: list.filter((s) => s.status === 'BOOKED' || s.status === 'LOCKED').length,
+          occupied: list.filter((s) => s.status === 'CHECKED_IN').length,
+          maintenance: list.filter((s) => s.status === 'MAINTENANCE').length,
+        });
 
-          return {
-            hourly: getStats(allSeats.filter((s) => s.category === 'HOURLY' || !s.category)),
-            monthly: getStats(allSeats.filter((s) => s.category === 'MONTHLY')),
-            yearly: getStats(allSeats.filter((s) => s.category === 'YEARLY')),
-            all: getStats(allSeats),
-          };
-        })(),
-      }));
+        return {
+          ...lib,
+          totalSeats: flatSeats.length > 0 ? flatSeats.length : lib.totalSeats,
+          photos: JSON.parse(lib.photos || '[]'),
+          facilities: JSON.parse(lib.facilities || '[]'),
+          seatZones: formattedZones,
+          seats: flatSeats,
+          categoryStats: {
+            hourly: getStats(flatSeats.filter((s) => s.category === 'HOURLY' || !s.category)),
+            monthly: getStats(flatSeats.filter((s) => s.category === 'MONTHLY')),
+            yearly: getStats(flatSeats.filter((s) => s.category === 'YEARLY')),
+            all: getStats(flatSeats),
+          },
+        };
+      });
 
       res.json({
         success: true,
         libraries: formatted,
       });
     } catch (error: any) {
+      if (error.message === 'NO_ASSIGNED_LIBRARY') {
+        res.status(403).json({ success: false, message: 'No library assigned to this manager account.' });
+        return;
+      }
       res.status(500).json({ success: false, message: 'Failed to fetch owner libraries', error: error.message });
     }
   }
@@ -486,14 +531,20 @@ export class OwnerController {
   static async toggleSeatAvailability(req: Request, res: Response): Promise<void> {
     try {
       const { seatId } = req.params;
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId, isManager } = await resolveActorScope(req);
 
       const seat = await prisma.seat.findUnique({
         where: { id: seatId },
         include: { library: true },
       });
 
-      if (!seat || seat.library.ownerId !== ownerId) {
+      const isAuthorized = seat
+        ? isManager
+          ? seat.libraryId === assignedLibraryId
+          : req.user!.role === 'ADMIN' || seat.library.ownerId === ownerId
+        : false;
+
+      if (!seat || !isAuthorized) {
         res.status(404).json({ success: false, message: 'Seat not found or unauthorized' });
         return;
       }
@@ -514,18 +565,19 @@ export class OwnerController {
   }
 
   /**
-   * Owner Revenue & Occupancy Dashboard Metrics
+   * Owner & Assigned Manager Revenue & Occupancy Dashboard Metrics
    */
   static async getRevenueDashboard(req: Request, res: Response): Promise<void> {
     try {
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId } = await resolveActorScope(req);
       const { libraryId } = req.query;
+      const targetLibraryId = assignedLibraryId || (typeof libraryId === 'string' ? libraryId : undefined);
 
-      // Find all libraries owned by this owner (or specific library if requested)
+      // Find all libraries owned by this owner (or specific library if requested/assigned)
       const libraries = await prisma.library.findMany({
         where: {
           ownerId,
-          ...(libraryId && typeof libraryId === 'string' ? { id: libraryId } : {}),
+          ...(targetLibraryId ? { id: targetLibraryId } : {}),
         },
         select: { id: true, name: true, totalSeats: true, lid: true },
       });
@@ -536,7 +588,7 @@ export class OwnerController {
       const bookings = await prisma.booking.findMany({
         where: {
           libraryId: { in: libraryIds },
-          status: { in: ['CONFIRMED', 'CHECKED_IN', 'COMPLETED'] },
+          status: { in: ['CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'ACTIVE'] },
         },
         include: {
           payment: true,
@@ -552,7 +604,7 @@ export class OwnerController {
       let totalOwnerEarnings = 0;
       let todayEarnings = 0;
 
-      const todayStr = new Date().toISOString().split('T')[0];
+      const todayStr = getIstDateString();
 
       bookings.forEach((b) => {
         if (b.payment) {
@@ -562,6 +614,13 @@ export class OwnerController {
           if (b.date === todayStr) {
             todayEarnings += b.payment.ownerEarnings;
           }
+        } else if (b.totalAmount) {
+          totalGrossRevenue += b.totalAmount;
+          const estNet = Math.round(b.totalAmount * 0.9 * 100) / 100;
+          totalOwnerEarnings += estNet;
+          if (b.date === todayStr) {
+            todayEarnings += estNet;
+          }
         }
       });
 
@@ -570,12 +629,20 @@ export class OwnerController {
 
       // Active bookings right now
       const now = new Date();
-      const activeRightNow = bookings.filter(
-        (b) => new Date(b.startDateTime) <= now && new Date(b.endDateTime) >= now
-      ).length;
+      const activeRightNow = bookings.filter((b) => {
+        if (b.status === 'COMPLETED') return false;
+        if (b.bookingType === 'MONTHLY' || b.bookingType === 'YEARLY') {
+          return !b.validUntil || new Date(b.validUntil) >= now;
+        }
+        return (
+          b.status === 'CHECKED_IN' ||
+          (b.startDateTime && b.endDateTime && new Date(b.startDateTime) <= now && new Date(b.endDateTime) >= now) ||
+          b.date === todayStr
+        );
+      }).length;
 
       const occupancyRate =
-        totalSeats > 0 ? parseFloat(((activeRightNow / totalSeats) * 100).toFixed(1)) : 0;
+        totalSeats > 0 ? Math.min(100, parseFloat(((activeRightNow / totalSeats) * 100).toFixed(1))) : 0;
 
       res.json({
         success: true,
@@ -592,6 +659,10 @@ export class OwnerController {
         recentBookings: bookings.slice(0, 10),
       });
     } catch (error: any) {
+      if (error.message === 'NO_ASSIGNED_LIBRARY') {
+        res.status(403).json({ success: false, message: 'No library assigned to this manager account.' });
+        return;
+      }
       res.status(500).json({ success: false, message: 'Failed to fetch owner revenue', error: error.message });
     }
   }
@@ -601,7 +672,7 @@ export class OwnerController {
    */
   static async verifyQrCode(req: Request, res: Response): Promise<void> {
     try {
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId, isManager } = await resolveActorScope(req);
       const { bookingCode } = req.body;
 
       if (!bookingCode) {
@@ -614,6 +685,7 @@ export class OwnerController {
         const parsed = JSON.parse(cleanCode);
         if (parsed.code) cleanCode = parsed.code.trim();
         else if (parsed.bookingCode) cleanCode = parsed.bookingCode.trim();
+        else if (parsed.id) cleanCode = parsed.id.trim();
       } catch (_) {}
 
       const booking = await prisma.booking.findFirst({
@@ -624,7 +696,7 @@ export class OwnerController {
           ],
         },
         include: {
-          user: { select: { id: true, name: true, email: true, phone: true } },
+          user: { select: { id: true, name: true, email: true, phone: true, avatar: true, studentId: true } },
           library: { select: { id: true, name: true, ownerId: true, city: true } },
           seat: { select: { id: true, seatNumber: true, seatType: true } },
           payment: true,
@@ -639,11 +711,15 @@ export class OwnerController {
         return;
       }
 
-      // Security check: Must belong to one of the owner's libraries (or admin)
-      if (req.user!.role !== 'ADMIN' && booking.library.ownerId !== ownerId) {
+      // Security check: Must belong to one of the owner's libraries (or manager's assigned library)
+      const isAuthorized = isManager
+        ? booking.libraryId === assignedLibraryId
+        : req.user!.role === 'ADMIN' || booking.library.ownerId === ownerId;
+
+      if (!isAuthorized) {
         res.status(403).json({
           success: false,
-          message: 'Access Denied: This booking pass belongs to a library managed by another owner.',
+          message: 'Access Denied: This booking pass belongs to another library branch.',
         });
         return;
       }
@@ -654,8 +730,8 @@ export class OwnerController {
         ? Math.max(0, Math.ceil((new Date(booking.validUntil).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
         : null;
 
-      // Check today's attendance for this pass (local date)
-      const todayDateStr = new Date().toLocaleDateString('en-CA');
+      // Check today's attendance for this pass (IST date)
+      const todayDateStr = getIstDateString(now);
       const todayAttendance = await prisma.attendance.findUnique({
         where: {
           bookingId_date: {
@@ -709,10 +785,17 @@ export class OwnerController {
    */
   static async checkInBooking(req: Request, res: Response): Promise<void> {
     try {
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId, isManager } = await resolveActorScope(req);
       const { bookingCode, bookingId } = req.body;
 
-      const codeOrId = (bookingCode || bookingId || '').trim();
+      let codeOrId = (bookingCode || bookingId || '').trim();
+      try {
+        const parsed = JSON.parse(codeOrId);
+        if (parsed.code) codeOrId = parsed.code.trim();
+        else if (parsed.bookingCode) codeOrId = parsed.bookingCode.trim();
+        else if (parsed.id) codeOrId = parsed.id.trim();
+      } catch (_) {}
+
       if (!codeOrId) {
         res.status(400).json({ success: false, message: 'Booking identifier is required.' });
         return;
@@ -734,7 +817,11 @@ export class OwnerController {
         return;
       }
 
-      if (req.user!.role !== 'ADMIN' && booking.library.ownerId !== ownerId) {
+      const isAuthorized = isManager
+        ? booking.libraryId === assignedLibraryId
+        : req.user!.role === 'ADMIN' || booking.library.ownerId === ownerId;
+
+      if (!isAuthorized) {
         res.status(403).json({ success: false, message: 'Unauthorized for this library.' });
         return;
       }
@@ -756,8 +843,8 @@ export class OwnerController {
         return;
       }
 
-      // Check duplicate attendance for today (strictly 1 attendance per day)
-      const todayDateStr = new Date().toLocaleDateString('en-CA');
+      // Check duplicate attendance for today (strictly 1 attendance per day in IST)
+      const todayDateStr = getIstDateString(now);
       const existingAttendance = await prisma.attendance.findUnique({
         where: {
           bookingId_date: {
@@ -824,14 +911,15 @@ export class OwnerController {
    */
   static async getStudentsAndAttendance(req: Request, res: Response): Promise<void> {
     try {
-      const ownerId = req.user!.id;
+      const { ownerId, assignedLibraryId } = await resolveActorScope(req);
       const { libraryId } = req.query;
+      const targetLibraryId = assignedLibraryId || (typeof libraryId === 'string' ? libraryId : undefined);
 
       // Find all libraries owned by this owner (or specific library)
       const libraries = await prisma.library.findMany({
         where: {
           ownerId,
-          ...(libraryId && typeof libraryId === 'string' ? { id: libraryId } : {}),
+          ...(targetLibraryId ? { id: targetLibraryId } : {}),
         },
         select: { id: true, name: true },
       });
@@ -844,10 +932,10 @@ export class OwnerController {
       const bookings = await prisma.booking.findMany({
         where: { libraryId: { in: libraryIds } },
         include: {
-          user: { select: { id: true, name: true, email: true, phone: true, avatar: true } },
+          user: { select: { id: true, name: true, email: true, phone: true, avatar: true, studentId: true } },
           library: { select: { id: true, name: true } },
           seat: { select: { id: true, seatNumber: true, seatType: true } },
-          payment: { select: { paymentStatus: true, transactionId: true, amount: true } },
+          payment: { select: { paymentStatus: true, transactionId: true, amount: true, ownerEarnings: true } },
           attendances: { orderBy: { checkInTime: 'desc' } },
         },
         orderBy: { createdAt: 'desc' },
@@ -882,7 +970,17 @@ export class OwnerController {
         include: {
           user: { select: { id: true, name: true, email: true, phone: true, avatar: true } },
           library: { select: { id: true, name: true } },
-          booking: { select: { bookingCode: true, bookingType: true, validUntil: true } },
+          booking: {
+            select: {
+              id: true,
+              bookingCode: true,
+              bookingType: true,
+              startTime: true,
+              endTime: true,
+              validUntil: true,
+              seat: { select: { seatNumber: true } },
+            },
+          },
         },
         orderBy: { checkInTime: 'desc' },
         take: 200,
@@ -895,6 +993,10 @@ export class OwnerController {
         attendanceLogs,
       });
     } catch (error: any) {
+      if (error.message === 'NO_ASSIGNED_LIBRARY') {
+        res.status(403).json({ success: false, message: 'No library assigned to this manager account.' });
+        return;
+      }
       res.status(500).json({
         success: false,
         message: 'Failed to fetch student and attendance records',

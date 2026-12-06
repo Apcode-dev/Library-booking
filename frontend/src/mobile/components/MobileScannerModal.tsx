@@ -39,9 +39,8 @@ export const MobileScannerModal: React.FC<MobileScannerModalProps> = ({
   onCheckInSuccess,
 }) => {
   const { user } = useAuth();
-  const isManagerRole = user?.role === 'MANAGER';
-  const verifyEndpoint = isManagerRole ? '/manager/verify-qr' : '/owner/verify-qr';
-  const checkInEndpoint = isManagerRole ? '/manager/check-in' : '/owner/check-in';
+  const verifyEndpoint = '/owner/verify-qr';
+  const checkInEndpoint = '/owner/check-in';
 
   const [scanMode, setScanMode] = useState<ScanMode>('CAMERA');
   const [manualCode, setManualCode] = useState('');

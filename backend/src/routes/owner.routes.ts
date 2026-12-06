@@ -4,36 +4,38 @@ import { authenticateUser, authorizeRoles } from '../middlewares/auth.middleware
 
 const router = Router();
 
-// Protect all owner routes: Must be authenticated and have role OWNER or ADMIN
-router.use(authenticateUser, authorizeRoles('OWNER', 'ADMIN'));
+// All routes require authentication
+router.use(authenticateUser);
 
-// Library creation & management
-router.post('/libraries', OwnerController.createLibrary);
-router.get('/my-libraries', OwnerController.getMyLibraries);
-router.put('/libraries/:id', OwnerController.updateLibrary);
+// Library creation & management (Owner / Admin only)
+router.post('/libraries', authorizeRoles('OWNER', 'ADMIN'), OwnerController.createLibrary);
+router.put('/libraries/:id', authorizeRoles('OWNER', 'ADMIN'), OwnerController.updateLibrary);
 
-// Seat management
-router.post('/libraries/:libraryId/seats', OwnerController.addSeat);
-router.patch('/seats/:seatId/toggle', OwnerController.toggleSeatAvailability);
+// Shared branch operations (Owner / Admin / Assigned Branch Manager — strictly scoped in controller)
+router.get('/my-libraries', authorizeRoles('OWNER', 'ADMIN', 'MANAGER'), OwnerController.getMyLibraries);
+router.get('/dashboard', authorizeRoles('OWNER', 'ADMIN', 'MANAGER'), OwnerController.getRevenueDashboard);
+router.get(
+  '/students-and-attendance',
+  authorizeRoles('OWNER', 'ADMIN', 'MANAGER'),
+  OwnerController.getStudentsAndAttendance
+);
+router.patch('/seats/:seatId/toggle', authorizeRoles('OWNER', 'ADMIN', 'MANAGER'), OwnerController.toggleSeatAvailability);
+router.post('/verify-qr', authorizeRoles('OWNER', 'ADMIN', 'MANAGER'), OwnerController.verifyQrCode);
+router.post('/check-in', authorizeRoles('OWNER', 'ADMIN', 'MANAGER'), OwnerController.checkInBooking);
 
-// Revenue & Occupancy Analytics
-router.get('/dashboard', OwnerController.getRevenueDashboard);
+// Seat creation (Owner / Admin only)
+router.post('/libraries/:libraryId/seats', authorizeRoles('OWNER', 'ADMIN'), OwnerController.addSeat);
 
-// QR Code Pass Verification & Student Check-In & Attendance
-router.post('/verify-qr', OwnerController.verifyQrCode);
-router.post('/check-in', OwnerController.checkInBooking);
-router.get('/students-and-attendance', OwnerController.getStudentsAndAttendance);
+// 6-Digit Security PIN & Library Lock Management (Owner / Admin only)
+router.get('/pin-status', authorizeRoles('OWNER', 'ADMIN'), OwnerController.getPinStatus);
+router.post('/security-pin/setup', authorizeRoles('OWNER', 'ADMIN'), OwnerController.setupSecurityPin);
+router.post('/security-pin/verify', authorizeRoles('OWNER', 'ADMIN'), OwnerController.verifySecurityPin);
+router.post('/security-pin/forgot', authorizeRoles('OWNER', 'ADMIN'), OwnerController.forgotSecurityPin);
+router.post('/security-pin/reset', authorizeRoles('OWNER', 'ADMIN'), OwnerController.resetSecurityPin);
 
-// 6-Digit Security PIN & Library Lock Management
-router.get('/pin-status', OwnerController.getPinStatus);
-router.post('/security-pin/setup', OwnerController.setupSecurityPin);
-router.post('/security-pin/verify', OwnerController.verifySecurityPin);
-router.post('/security-pin/forgot', OwnerController.forgotSecurityPin);
-router.post('/security-pin/reset', OwnerController.resetSecurityPin);
-
-// Library Managers Management (Appointed by Owner)
-router.get('/managers', OwnerController.getManagers);
-router.post('/managers', OwnerController.createManager);
-router.delete('/managers/:id', OwnerController.deleteManager);
+// Library Managers Management (Owner / Admin only)
+router.get('/managers', authorizeRoles('OWNER', 'ADMIN'), OwnerController.getManagers);
+router.post('/managers', authorizeRoles('OWNER', 'ADMIN'), OwnerController.createManager);
+router.delete('/managers/:id', authorizeRoles('OWNER', 'ADMIN'), OwnerController.deleteManager);
 
 export default router;

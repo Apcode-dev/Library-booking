@@ -122,62 +122,195 @@ export const MobileManagerScreen: React.FC<MobileManagerScreenProps> = ({
     else setRefreshing(true);
 
     try {
-      const results = await Promise.allSettled([
-        api.get('/manager/dashboard'),
-        api.get('/manager/users'),
-        activeTab === 'manager_attendance' ? api.get('/manager/attendance') : Promise.resolve(null),
+      // Fetch from the exact same Owner APIs (backend scopes strictly to Manager's assigned library)
+      const [libsRes, dashMetricsRes, studentsRes] = await Promise.allSettled([
+        api.get('/owner/my-libraries'),
+        api.get('/owner/dashboard'),
+        api.get('/owner/students-and-attendance'),
       ]);
 
-      const [dashResult, usersResult, attendanceResult] = results;
+      const libsSuccess =
+        libsRes.status === 'fulfilled' &&
+        libsRes.value.data?.success &&
+        Array.isArray(libsRes.value.data.libraries) &&
+        libsRes.value.data.libraries.length > 0;
 
-      if (dashResult.status === 'fulfilled' && dashResult.value.data?.success) {
-        const d = dashResult.value.data;
-        setLibrary(d.library);
-        setManagerInfo(d.manager);
-        setTodayCheckIns(d.todayCheckIns || 0);
-        setActiveBookingsCount(d.activeBookings || 0);
-        setDashboardMetrics(d.metrics || null);
-        if (Array.isArray(d.allBookings)) {
-          setAllBookingsList(d.allBookings);
-          const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-          setDailyBookingsList(
-            d.allBookings.filter(
-              (b: any) =>
-                b.date === todayStr ||
-                b.status === 'CHECKED_IN' ||
-                ((b.bookingType === 'MONTHLY' || b.bookingType === 'YEARLY') &&
-                  ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'].includes(b.status) &&
-                  (!b.validUntil || new Date(b.validUntil) >= new Date()))
-            )
-          );
-        }
-        if (Array.isArray(d.recentAttendance)) {
-          setRecentAttendance(d.recentAttendance);
-        }
+      if (libsSuccess) {
+        const assignedLib = libsRes.value.data.libraries[0];
+        setLibrary(assignedLib);
         setLoadError(null);
         setLastSyncedAt(new Date());
+
+        const ownerMetrics =
+          dashMetricsRes.status === 'fulfilled' && dashMetricsRes.value.data?.success
+            ? dashMetricsRes.value.data.metrics
+            : null;
+
+        const daily =
+          studentsRes.status === 'fulfilled' && studentsRes.value.data?.success
+            ? studentsRes.value.data.dailyBookings || []
+            : [];
+        const premium =
+          studentsRes.status === 'fulfilled' && studentsRes.value.data?.success
+            ? studentsRes.value.data.premiumPasses || []
+            : [];
+        const attLogs =
+          studentsRes.status === 'fulfilled' && studentsRes.value.data?.success
+            ? studentsRes.value.data.attendanceLogs || []
+            : [];
+
+        const combinedBookings = [...daily, ...premium].sort(
+          (a: any, b: any) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+        );
+
+        setAllBookingsList(combinedBookings);
+        setRecentAttendance(attLogs);
+
+        const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+        const currentMonthKey = todayStr.slice(0, 7);
+        const [curY, curM] = currentMonthKey.split('-');
+        const monthNames = [
+          'January', 'February', 'March', 'April', 'May', 'June',
+          'July', 'August', 'September', 'October', 'November', 'December',
+        ];
+        const currentMonthName = `${monthNames[parseInt(curM, 10) - 1] || curM} ${curY}`;
+
+        // Compute monthly net, today's payout, and archived months from combined bookings (matching Owner logic)
+        let currentMonthRevenue = 0;
+        let currentMonthGrossRevenue = 0;
+        let todayRevenue = 0;
+        let todayGrossRevenue = 0;
+        let totalBranchNetEarnings = 0;
+        const oldRecordsMap = new Map<string, { net: number; gross: number; count: number }>();
+
+        const paidBookings = combinedBookings.filter((b: any) =>
+          ['CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'ACTIVE'].includes(b.status)
+        );
+
+        paidBookings.forEach((b: any) => {
+          const gross = b.payment?.amount ?? b.totalAmount ?? 0;
+          const net = b.payment?.ownerEarnings ?? Math.round(gross * 0.9 * 100) / 100;
+          const bDateStr =
+            b.date ||
+            (b.createdAt ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(b.createdAt)) : '');
+          const bMonthKey = bDateStr ? bDateStr.slice(0, 7) : currentMonthKey;
+
+          totalBranchNetEarnings += net;
+          if (bDateStr === todayStr) {
+            todayRevenue += net;
+            todayGrossRevenue += gross;
+          }
+          if (bMonthKey === currentMonthKey) {
+            currentMonthRevenue += net;
+            currentMonthGrossRevenue += gross;
+          } else if (bMonthKey < currentMonthKey) {
+            const cur = oldRecordsMap.get(bMonthKey) || { net: 0, gross: 0, count: 0 };
+            cur.net += net;
+            cur.gross += gross;
+            cur.count += 1;
+            oldRecordsMap.set(bMonthKey, cur);
+          }
+        });
+
+        const oldRecords = Array.from(oldRecordsMap.entries())
+          .map(([mKey, data]) => {
+            const [y, m] = mKey.split('-');
+            return {
+              monthKey: mKey,
+              label: `${monthNames[parseInt(m, 10) - 1] || mKey} ${y}`,
+              totalRevenue: Math.round(data.net * 100) / 100,
+              grossRevenue: Math.round(data.gross * 100) / 100,
+              bookingsCount: data.count,
+            };
+          })
+          .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
+
+        const totalSeatsCount = assignedLib.seats?.length || assignedLib.totalSeats || ownerMetrics?.totalSeats || 0;
+        const seatActiveCount = (assignedLib.seats || []).filter(
+          (s: any) => s.status === 'CHECKED_IN' || s.status === 'BOOKED'
+        ).length;
+        const occupiedCount = seatActiveCount > 0 ? seatActiveCount : ownerMetrics?.activeRightNow ?? 0;
+        const occRate =
+          totalSeatsCount > 0
+            ? Math.min(100, Math.round((occupiedCount / totalSeatsCount) * 100))
+            : ownerMetrics?.occupancyRate ?? 0;
+
+        setTodayCheckIns(attLogs.filter((a: any) => a.date === todayStr).length);
+        setActiveBookingsCount(occupiedCount);
+        setDashboardMetrics({
+          todayRevenue: ownerMetrics?.todayEarnings ?? Math.round(todayRevenue * 100) / 100,
+          todayGrossRevenue: Math.round(todayGrossRevenue * 100) / 100,
+          currentMonthRevenue: Math.round(currentMonthRevenue * 100) / 100,
+          currentMonthGrossRevenue: Math.round(currentMonthGrossRevenue * 100) / 100,
+          totalBranchNetEarnings: ownerMetrics?.totalOwnerEarnings ?? Math.round(totalBranchNetEarnings * 100) / 100,
+          currentMonthName,
+          totalSeats: totalSeatsCount,
+          onlineSeats: (assignedLib.seats || []).filter((s: any) => s.isAvailable !== false).length || totalSeatsCount,
+          occupiedSeats: occupiedCount,
+          occupancyRate: occRate,
+          oldRecords,
+        });
+
+        setDailyBookingsList(
+          combinedBookings.filter(
+            (b: any) =>
+              b.date === todayStr ||
+              b.status === 'CHECKED_IN' ||
+              ((b.bookingType === 'MONTHLY' || b.bookingType === 'YEARLY') &&
+                ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'].includes(b.status) &&
+                (!b.validUntil || new Date(b.validUntil) >= new Date()))
+          )
+        );
+
+        // Deduplicate branch students from bookings (matching Owner Student Directory)
+        const studentMap = new Map<string, any>();
+        combinedBookings.forEach((b: any) => {
+          if (!b.user) return;
+          const sid = b.user.id || b.user.email || b.user.phone;
+          if (!studentMap.has(sid)) {
+            studentMap.set(sid, {
+              ...b.user,
+              totalBookings: 0,
+              lastVisit: b.createdAt,
+              lastSeatNumber: b.seat?.seatNumber || 'N/A',
+              bookingStatus: b.status,
+            });
+          }
+          studentMap.get(sid).totalBookings += 1;
+        });
+        setUsersList(Array.from(studentMap.values()));
       } else {
-        const errMsg =
-          dashResult.status === 'fulfilled'
-            ? dashResult.value.data?.message
-            : (dashResult.reason as any)?.response?.data?.message ||
-              ((dashResult.reason as any)?.code === 'ECONNABORTED'
-                ? 'Server took too long to respond. Tap Retry.'
-                : 'Failed to load live dashboard data.');
-        if (!library || !silent) {
-          setLoadError(errMsg || 'Unable to sync manager dashboard.');
+        // Fallback to /manager/dashboard if owner endpoint returned unavailable
+        const [mgrDashRes, mgrUsersRes] = await Promise.allSettled([
+          api.get('/manager/dashboard'),
+          api.get('/manager/users'),
+        ]);
+        if (mgrDashRes.status === 'fulfilled' && mgrDashRes.value.data?.success) {
+          const d = mgrDashRes.value.data;
+          setLibrary(d.library);
+          setManagerInfo(d.manager);
+          setTodayCheckIns(d.todayCheckIns || 0);
+          setActiveBookingsCount(d.activeBookings || 0);
+          setDashboardMetrics(d.metrics || null);
+          if (Array.isArray(d.allBookings)) setAllBookingsList(d.allBookings);
+          if (Array.isArray(d.recentAttendance)) setRecentAttendance(d.recentAttendance);
+          setLoadError(null);
+          setLastSyncedAt(new Date());
+          if (mgrUsersRes.status === 'fulfilled' && mgrUsersRes.value.data?.success) {
+            setUsersList(mgrUsersRes.value.data.students || []);
+          }
+        } else {
+          const errMsg =
+            libsRes.status === 'fulfilled'
+              ? libsRes.value.data?.message
+              : (libsRes.reason as any)?.response?.data?.message ||
+                ((libsRes.reason as any)?.code === 'ECONNABORTED'
+                  ? 'Server took too long to respond. Tap Retry.'
+                  : 'Failed to load live dashboard data.');
+          if (!library || !silent) {
+            setLoadError(errMsg || 'Unable to sync manager dashboard.');
+          }
         }
-      }
-
-      if (attendanceResult.status === 'fulfilled' && attendanceResult.value?.data?.success) {
-        setRecentAttendance(attendanceResult.value.data.attendanceLogs || []);
-        if (typeof attendanceResult.value.data.todayCheckIns === 'number') {
-          setTodayCheckIns(attendanceResult.value.data.todayCheckIns);
-        }
-      }
-
-      if (usersResult.status === 'fulfilled' && usersResult.value?.data?.success) {
-        setUsersList(usersResult.value.data.students || []);
       }
     } catch (err: any) {
       if (!silent) {
@@ -298,7 +431,7 @@ export const MobileManagerScreen: React.FC<MobileManagerScreenProps> = ({
   const handleToggleSeat = async (seatId: string) => {
     setSeatActionLoading(true);
     try {
-      const res = await api.patch(`/manager/seats/${seatId}/toggle`);
+      const res = await api.patch(`/owner/seats/${seatId}/toggle`);
       if (res.data.success) {
         toast.success(res.data.message || 'Desk status updated! ✅');
         setSelectedSeatForAction(null);
@@ -332,9 +465,9 @@ export const MobileManagerScreen: React.FC<MobileManagerScreenProps> = ({
     setVerifyingCode(true);
     setSeatActionLoading(true);
     try {
-      const verifyRes = await api.post('/manager/verify-qr', { bookingCode: code });
+      const verifyRes = await api.post('/owner/verify-qr', { bookingCode: code });
       if (verifyRes.data.success && verifyRes.data.booking) {
-        const checkInRes = await api.post('/manager/check-in', { bookingCode: code });
+        const checkInRes = await api.post('/owner/check-in', { bookingCode: code });
         if (checkInRes.data.success) {
           toast.success(
             checkInRes.data.alreadyMarked
