@@ -1,5 +1,22 @@
 import prisma from '../config/prisma';
-import { createDateTime } from './time.utils';
+
+/**
+ * Converts a YYYY-MM-DD and HH:MM string into an explicit IST (+05:30) Date,
+ * guaranteeing identical behavior on both UTC cloud servers (Render) and local IST machines.
+ */
+export function createIstDateTime(dateStr: string, timeStr: string, addDays = 0): Date {
+  const [hh, mm] = (timeStr || '00:00').split(':').map((n) => parseInt(n, 10) || 0);
+  const pad = (v: number) => String(v).padStart(2, '0');
+  const base = new Date(`${dateStr}T${pad(hh)}:${pad(mm)}:00+05:30`);
+  if (addDays !== 0) {
+    base.setUTCDate(base.getUTCDate() + addDays);
+  }
+  return base;
+}
+
+export function getIstDateString(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(date);
+}
 
 /**
  * Automatically reconciles unclosed attendances:
@@ -10,7 +27,7 @@ import { createDateTime } from './time.utils';
 export async function autoReconcileExpiredAttendance(libraryIds?: string[] | string): Promise<number> {
   try {
     const now = new Date();
-    const todayStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(now);
+    const todayStr = getIstDateString(now);
 
     const libFilter = libraryIds
       ? Array.isArray(libraryIds)
@@ -18,7 +35,6 @@ export async function autoReconcileExpiredAttendance(libraryIds?: string[] | str
         : libraryIds
       : undefined;
 
-    // Fetch unclosed attendances (where checkOutTime is null)
     const unclosed = await prisma.attendance.findMany({
       where: {
         checkOutTime: null,
@@ -35,6 +51,7 @@ export async function autoReconcileExpiredAttendance(libraryIds?: string[] | str
             startDateTime: true,
             endDateTime: true,
             isCurrentlyInside: true,
+            status: true,
           },
         },
       },
@@ -48,7 +65,6 @@ export async function autoReconcileExpiredAttendance(libraryIds?: string[] | str
     for (const att of unclosed) {
       const b = att.booking;
       if (!b) {
-        // Attendance with no booking: close at check-in + 4 hours or now
         const fallbackExit = new Date(att.checkInTime.getTime() + 4 * 60 * 60 * 1000);
         if (now > fallbackExit) {
           await prisma.attendance.update({
@@ -68,39 +84,33 @@ export async function autoReconcileExpiredAttendance(libraryIds?: string[] | str
       let shouldAutoExit = false;
       let calculatedExitTime: Date = now;
 
+      const isOvernight = Boolean(b.startTime && b.endTime && b.endTime <= b.startTime);
+
       if (b.bookingType === 'HOURLY' || b.bookingType === 'DAILY') {
-        // Hourly or Daily booking
-        if (b.endDateTime && now > new Date(b.endDateTime)) {
+        if (b.endTime) {
+          const istSlotEnd = createIstDateTime(att.date, b.endTime, isOvernight ? 1 : 0);
+          if (now > istSlotEnd) {
+            shouldAutoExit = true;
+            calculatedExitTime = istSlotEnd;
+          }
+        } else if (att.date < todayStr) {
+          shouldAutoExit = true;
+          calculatedExitTime = new Date(att.checkInTime.getTime() + 2 * 60 * 60 * 1000);
+        } else if (b.endDateTime && now > new Date(b.endDateTime)) {
           shouldAutoExit = true;
           calculatedExitTime = new Date(b.endDateTime);
-        } else if (att.date < todayStr) {
-          // Date is in the past
-          shouldAutoExit = true;
-          calculatedExitTime = b.endTime
-            ? createDateTime(att.date, b.endTime)
-            : new Date(att.checkInTime.getTime() + 2 * 60 * 60 * 1000);
-        } else if (b.endTime) {
-          const shiftEnd = createDateTime(att.date, b.endTime);
+        }
+      } else {
+        // MONTHLY or YEARLY pass with daily recurring shift
+        if (b.endTime) {
+          const shiftEnd = createIstDateTime(att.date, b.endTime, isOvernight ? 1 : 0);
           if (now > shiftEnd) {
             shouldAutoExit = true;
             calculatedExitTime = shiftEnd;
           }
-        }
-      } else {
-        // MONTHLY or YEARLY pass with daily recurring shift
-        if (att.date < todayStr) {
-          // Attended on a past calendar day
+        } else if (att.date < todayStr) {
           shouldAutoExit = true;
-          calculatedExitTime = b.endTime
-            ? createDateTime(att.date, b.endTime)
-            : new Date(att.checkInTime.getTime() + 8 * 60 * 60 * 1000);
-        } else if (b.endTime) {
-          // Attended today, check if shift end time has passed
-          const todayShiftEnd = createDateTime(todayStr, b.endTime);
-          if (now > todayShiftEnd) {
-            shouldAutoExit = true;
-            calculatedExitTime = todayShiftEnd;
-          }
+          calculatedExitTime = new Date(att.checkInTime.getTime() + 8 * 60 * 60 * 1000);
         }
       }
 
@@ -118,7 +128,7 @@ export async function autoReconcileExpiredAttendance(libraryIds?: string[] | str
           },
         });
 
-        if (b.isCurrentlyInside) {
+        if (b.isCurrentlyInside || (b.bookingType === 'HOURLY' && b.status === 'CHECKED_IN')) {
           await prisma.booking.update({
             where: { id: b.id },
             data: {

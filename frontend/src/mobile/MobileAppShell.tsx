@@ -95,6 +95,9 @@ export const MobileAppShell: React.FC = () => {
         } else if (!user && hasDismissedWelcome) {
           // In guest mode, back from explore takes back to welcome gateway
           setHasDismissedWelcome(false);
+        } else if (user?.role === 'MANAGER') {
+          if (activeTab !== 'manager_dashboard') setActiveTab('manager_dashboard');
+          else CapApp.exitApp();
         } else if (user?.role === 'OWNER') {
           if (activeTab !== 'owner_dashboard') setActiveTab('owner_dashboard');
           else CapApp.exitApp();

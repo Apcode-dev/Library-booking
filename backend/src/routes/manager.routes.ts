@@ -18,6 +18,8 @@ router.get('/bookings/daily', ManagerController.getDailyBookings);
 router.get('/bookings/old', ManagerController.getOldBookings);
 
 // Attendance & Gate Pass Scanner strictly for assigned library
+router.get('/attendance', ManagerController.getAttendance);
+router.post('/attendance/:id/checkout', ManagerController.checkOutAttendance);
 router.post('/verify-qr', ManagerController.verifyQrCode);
 router.post('/check-in', ManagerController.checkInBooking);
 

@@ -1,11 +1,124 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import prisma from '../config/prisma';
-import { autoReconcileExpiredAttendance } from '../utils/attendance.reconcile';
+import {
+  autoReconcileExpiredAttendance,
+  createIstDateTime,
+  getIstDateString,
+} from '../utils/attendance.reconcile';
+
+function parseMinutes(hhmm?: string | null): number | null {
+  if (!hhmm || !hhmm.includes(':')) return null;
+  const [h, m] = hhmm.split(':').map((v) => parseInt(v, 10));
+  if (isNaN(h) || isNaN(m)) return null;
+  return h * 60 + m;
+}
+
+function getCurrentIstMinutes(now: Date = new Date()): number {
+  const istTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(now);
+  const [h, m] = istTime.split(':').map((v) => parseInt(v, 10) || 0);
+  return h * 60 + m;
+}
+
+/**
+ * Determines whether a booking is currently active/reserved for live seat map & occupancy.
+ * Handles IST calendar dates & overnight shifts reliably regardless of server UTC timezone.
+ */
+function evaluateLiveBookingState(
+  b: any,
+  now: Date,
+  todayIstStr: string,
+  nowIstMins: number,
+  openAttendanceByBookingId: Map<string, any>
+): { isReservedNow: boolean; isCheckedInNow: boolean; isOccupyingNow: boolean } {
+  const activeStatuses = ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'];
+  if (!activeStatuses.includes(b.status)) {
+    return { isReservedNow: false, isCheckedInNow: false, isOccupyingNow: false };
+  }
+
+  const openAttToday = openAttendanceByBookingId.get(b.id);
+  const isPass = b.bookingType === 'MONTHLY' || b.bookingType === 'YEARLY';
+
+  if (isPass) {
+    const isNotExpired = !b.validUntil || new Date(b.validUntil) >= now;
+    if (!isNotExpired) {
+      return { isReservedNow: false, isCheckedInNow: false, isOccupyingNow: false };
+    }
+
+    const checkedIn = Boolean(openAttToday && openAttToday.date === todayIstStr) || Boolean(b.isCurrentlyInside);
+
+    // Check if hour-based recurring shift is active right now
+    const startMins = parseMinutes(b.startTime);
+    const endMins = parseMinutes(b.endTime);
+    let inShiftNow = true;
+    if (startMins !== null && endMins !== null) {
+      if (endMins > startMins) {
+        inShiftNow = nowIstMins >= startMins && nowIstMins <= endMins;
+      } else {
+        // Overnight shift (e.g. 20:00 to 08:00)
+        inShiftNow = nowIstMins >= startMins || nowIstMins <= endMins;
+      }
+    }
+
+    return {
+      isReservedNow: true,
+      isCheckedInNow: checkedIn,
+      isOccupyingNow: checkedIn || inShiftNow,
+    };
+  }
+
+  // HOURLY or DAILY booking
+  const bDate = b.date || getIstDateString(new Date(b.createdAt));
+  if (bDate > todayIstStr) {
+    // Future date booking (upcoming tomorrow+)
+    return { isReservedNow: false, isCheckedInNow: false, isOccupyingNow: false };
+  }
+
+  const startMins = parseMinutes(b.startTime);
+  const endMins = parseMinutes(b.endTime);
+  const isOvernight = startMins !== null && endMins !== null && endMins <= startMins;
+
+  if (bDate < todayIstStr) {
+    // Past date: only valid if it was yesterday's overnight slot ending this morning
+    const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const yesterdayStr = getIstDateString(yesterday);
+    if (bDate === yesterdayStr && isOvernight && endMins !== null && nowIstMins <= endMins) {
+      const checkedIn = Boolean(openAttToday) || b.status === 'CHECKED_IN' || Boolean(b.isCurrentlyInside);
+      return { isReservedNow: true, isCheckedInNow: checkedIn, isOccupyingNow: true };
+    }
+    return { isReservedNow: false, isCheckedInNow: false, isOccupyingNow: false };
+  }
+
+  // bDate === todayIstStr
+  if (startMins !== null && endMins !== null) {
+    const slotEndPassed = !isOvernight && nowIstMins > endMins;
+    if (slotEndPassed) {
+      return { isReservedNow: false, isCheckedInNow: false, isOccupyingNow: false };
+    }
+    const checkedIn = Boolean(openAttToday) || b.status === 'CHECKED_IN' || Boolean(b.isCurrentlyInside);
+    const inWindow = isOvernight
+      ? nowIstMins >= startMins
+      : nowIstMins >= startMins && nowIstMins <= endMins;
+    return {
+      isReservedNow: true,
+      isCheckedInNow: checkedIn,
+      isOccupyingNow: checkedIn || inWindow,
+    };
+  }
+
+  // Fallback if times weren't specified on today's booking
+  const checkedIn = Boolean(openAttToday) || b.status === 'CHECKED_IN' || Boolean(b.isCurrentlyInside);
+  return { isReservedNow: true, isCheckedInNow: checkedIn, isOccupyingNow: true };
+}
 
 export class ManagerController {
   /**
-   * Get Manager Assigned Library Dashboard
+   * Get Manager Assigned Library Dashboard (Fast unified live data)
    */
   static async getDashboard(req: Request, res: Response): Promise<void> {
     try {
@@ -17,6 +130,7 @@ export class ManagerController {
           name: true,
           email: true,
           phone: true,
+          avatar: true,
           role: true,
           securityPin: true,
           assignedLibraryId: true,
@@ -31,56 +145,86 @@ export class ManagerController {
         return;
       }
 
+      const libraryId = manager.assignedLibraryId;
       const now = new Date();
-      const library = await prisma.library.findUnique({
-        where: { id: manager.assignedLibraryId },
-        include: {
-          seatZones: {
-            include: {
-              seats: {
-                include: {
-                  bookings: {
-                    where: {
-                      status: { in: ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'] },
-                    },
-                    include: {
-                      user: { select: { name: true, email: true } },
-                    },
-                    orderBy: { createdAt: 'desc' },
-                  },
-                  seatLocks: {
-                    where: {
-                      status: 'ACTIVE',
-                      expiresAt: { gt: now },
-                    },
-                  },
-                },
-                orderBy: { seatNumber: 'asc' },
-              },
-            },
-          },
-          seats: {
-            include: {
-              bookings: {
-                where: {
-                  status: { in: ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'] },
-                },
-                include: {
-                  user: { select: { name: true, email: true } },
-                },
-                orderBy: { createdAt: 'desc' },
-              },
-              seatLocks: {
-                where: {
-                  status: 'ACTIVE',
-                  expiresAt: { gt: now },
+      const todayDateStr = getIstDateString(now);
+      const nowIstMins = getCurrentIstMinutes(now);
+      const [currentYearStr, currentMonthStr] = todayDateStr.split('-');
+      const currentYear = parseInt(currentYearStr, 10);
+      const currentMonth = parseInt(currentMonthStr, 10) - 1;
+      const currentMonthKey = `${currentYearStr}-${currentMonthStr}`;
+
+      // Run auto-reconciliation first so attendance & check-out status is fresh
+      await autoReconcileExpiredAttendance(libraryId);
+
+      // Fetch library structure + bookings + active locks + attendances in parallel (4 fast queries instead of 15+ nested joins)
+      const [library, rawBookings, activeLocks, recentAttendanceLogs, todayCheckIns] = await Promise.all([
+        prisma.library.findUnique({
+          where: { id: libraryId },
+          include: {
+            seatZones: {
+              include: {
+                seats: {
+                  orderBy: { seatNumber: 'asc' },
                 },
               },
             },
-            orderBy: { seatNumber: 'asc' },
+            seats: {
+              orderBy: { seatNumber: 'asc' },
+            },
           },
-        },
-      });
+        }),
+        prisma.booking.findMany({
+          where: { libraryId },
+          include: {
+            payment: true,
+            user: {
+              select: {
+                id: true,
+                name: true,
+                email: true,
+                phone: true,
+                avatar: true,
+                studentId: true,
+              },
+            },
+            seat: { select: { id: true, seatNumber: true, seatType: true, category: true } },
+          },
+          orderBy: { createdAt: 'desc' },
+        }),
+        prisma.seatLock.findMany({
+          where: {
+            seat: { libraryId },
+            status: 'ACTIVE',
+            expiresAt: { gt: now },
+          },
+        }),
+        prisma.attendance.findMany({
+          where: { libraryId },
+          include: {
+            user: { select: { id: true, name: true, phone: true, email: true, avatar: true } },
+            booking: {
+              select: {
+                id: true,
+                bookingCode: true,
+                bookingType: true,
+                startTime: true,
+                endTime: true,
+                validUntil: true,
+                seat: { select: { seatNumber: true } },
+              },
+            },
+          },
+          orderBy: { checkInTime: 'desc' },
+          take: 150,
+        }),
+        prisma.attendance.count({
+          where: {
+            libraryId,
+            date: todayDateStr,
+          },
+        }),
+      ]);
 
       if (!library) {
         res.status(404).json({
@@ -90,84 +234,72 @@ export class ManagerController {
         return;
       }
 
-      const todayDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-      const [currentYearStr, currentMonthStr] = todayDateStr.split('-');
-      const currentYear = parseInt(currentYearStr, 10);
-      const currentMonth = parseInt(currentMonthStr, 10) - 1; // 0-indexed
-      const currentMonthKey = `${currentYearStr}-${currentMonthStr}`;
+      // Sync totalSeats column if actual created seats count differs
+      const actualSeatCount = library.seats?.length || 0;
+      const effectiveTotalSeats = actualSeatCount > 0 ? actualSeatCount : library.totalSeats || 0;
+      if (actualSeatCount > 0 && library.totalSeats !== actualSeatCount) {
+        prisma.library
+          .update({ where: { id: libraryId }, data: { totalSeats: actualSeatCount } })
+          .catch(() => {});
+      }
 
-      // Auto-reconcile expired attendances for this library
-      await autoReconcileExpiredAttendance(library.id);
+      // Build open attendance lookup (unclosed punches)
+      const openAttendanceByBookingId = new Map<string, any>();
+      for (const att of recentAttendanceLogs) {
+        if (!att.checkOutTime && att.bookingId && !openAttendanceByBookingId.has(att.bookingId)) {
+          openAttendanceByBookingId.set(att.bookingId, att);
+        }
+      }
 
-      const todayCheckIns = await prisma.attendance.count({
-        where: {
-          libraryId: library.id,
-          date: todayDateStr,
-        },
-      });
+      // Filter revenue-bearing bookings (matching Owner payout rules)
+      const paidStatuses = ['CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'ACTIVE'];
+      const revenueBookings = rawBookings.filter((b) => paidStatuses.includes(b.status));
 
-      const recentAttendanceLogs = await prisma.attendance.findMany({
-        where: {
-          libraryId: library.id,
-        },
-        include: {
-          user: { select: { id: true, name: true, phone: true, avatar: true } },
-          booking: { select: { bookingCode: true, bookingType: true, seat: { select: { seatNumber: true } } } },
-        },
-        orderBy: { checkInTime: 'desc' },
-        take: 50,
-      });
+      let todayNetEarnings = 0;
+      let todayGrossRevenue = 0;
+      let currentMonthNetEarnings = 0;
+      let currentMonthGrossRevenue = 0;
+      let totalBranchNetEarnings = 0;
+      let totalBranchGrossRevenue = 0;
 
-      const activeBookings = await prisma.booking.count({
-        where: {
-          libraryId: library.id,
-          status: { in: ['CONFIRMED', 'ACTIVE', 'CHECKED_IN'] },
-        },
-      });
-
-      // Fetch confirmed/completed bookings for revenue & occupancy calculation
-      const allBookings = await prisma.booking.findMany({
-        where: {
-          libraryId: library.id,
-          status: { in: ['CONFIRMED', 'CHECKED_IN', 'COMPLETED', 'ACTIVE'] },
-        },
-        include: {
-          payment: true,
-          user: { select: { id: true, name: true, email: true, phone: true } },
-          seat: { select: { id: true, seatNumber: true, seatType: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      let todayRevenue = 0;
-      let currentMonthRevenue = 0;
-      const oldRecordsMap = new Map<string, { totalRevenue: number; bookingsCount: number }>();
-
+      const oldRecordsMap = new Map<string, { totalRevenue: number; netEarnings: number; bookingsCount: number }>();
       const monthNames = [
         'January', 'February', 'March', 'April', 'May', 'June',
-        'July', 'August', 'September', 'October', 'November', 'December'
+        'July', 'August', 'September', 'October', 'November', 'December',
       ];
 
-      allBookings.forEach((b) => {
-        const amount = b.payment?.amount || b.totalAmount || 0;
-        const bDateStr = b.date || (b.createdAt ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(b.createdAt)) : '');
+      for (const b of revenueBookings) {
+        const gross = b.payment?.amount ?? b.totalAmount ?? 0;
+        const net = b.payment?.ownerEarnings ?? Math.round(gross * 0.9 * 100) / 100;
+        const bDateStr =
+          b.date ||
+          (b.createdAt ? getIstDateString(new Date(b.createdAt)) : '');
         const bMonthKey = bDateStr ? bDateStr.slice(0, 7) : currentMonthKey;
 
+        totalBranchGrossRevenue += gross;
+        totalBranchNetEarnings += net;
+
         if (bDateStr === todayDateStr) {
-          todayRevenue += amount;
+          todayGrossRevenue += gross;
+          todayNetEarnings += net;
         }
 
         if (bMonthKey === currentMonthKey) {
-          currentMonthRevenue += amount;
+          currentMonthGrossRevenue += gross;
+          currentMonthNetEarnings += net;
         } else if (bMonthKey < currentMonthKey) {
-          const current = oldRecordsMap.get(bMonthKey) || { totalRevenue: 0, bookingsCount: 0 };
-          current.totalRevenue += amount;
+          const current = oldRecordsMap.get(bMonthKey) || {
+            totalRevenue: 0,
+            netEarnings: 0,
+            bookingsCount: 0,
+          };
+          current.totalRevenue += gross;
+          current.netEarnings += net;
           current.bookingsCount += 1;
           oldRecordsMap.set(bMonthKey, current);
         }
-      });
+      }
 
-      // Format oldRecords as sorted array (most recent past month first)
       const oldRecords = Array.from(oldRecordsMap.entries())
         .map(([mKey, data]) => {
           const [y, m] = mKey.split('-');
@@ -176,39 +308,64 @@ export class ManagerController {
           return {
             monthKey: mKey,
             label,
-            totalRevenue: Math.round(data.totalRevenue * 100) / 100,
+            totalRevenue: Math.round(data.netEarnings * 100) / 100,
+            grossRevenue: Math.round(data.totalRevenue * 100) / 100,
             bookingsCount: data.bookingsCount,
           };
         })
         .sort((a, b) => b.monthKey.localeCompare(a.monthKey));
 
-      const totalSeats = library.seats.length || library.totalSeats || 0;
-      const activeRightNow = allBookings.filter((b) => {
-        if (b.status === 'CHECKED_IN') return true;
-        if (b.status === 'ACTIVE' || b.status === 'CONFIRMED') {
-          if (b.date === todayDateStr) return true;
-          if (b.validUntil && new Date(b.validUntil) >= now) return true;
-          if (b.startDateTime && b.endDateTime) {
-            const start = new Date(b.startDateTime);
-            const end = new Date(b.endDateTime);
-            return start <= now && end >= now;
-          }
-        }
-        return false;
-      }).length;
+      // Map active/live bookings & locks by seatId for instant O(1) lookup
+      const seatLiveBookingMap = new Map<string, { booking: any; isCheckedInNow: boolean; isOccupyingNow: boolean }>();
+      let liveReservedCount = 0;
+      let liveOccupiedCount = 0;
 
-      const liveOccupiedSeats = activeRightNow > 0 ? activeRightNow : (activeBookings > 0 ? activeBookings : 0);
-      const occupancyRate = totalSeats > 0 ? Math.min(100, Math.round((liveOccupiedSeats / totalSeats) * 100)) : 0;
+      for (const b of rawBookings) {
+        const evalState = evaluateLiveBookingState(b, now, todayDateStr, nowIstMins, openAttendanceByBookingId);
+        if (!evalState.isReservedNow) continue;
+
+        liveReservedCount += 1;
+        if (evalState.isOccupyingNow) {
+          liveOccupiedCount += 1;
+        }
+
+        const existing = seatLiveBookingMap.get(b.seatId);
+        // Prefer CHECKED_IN or currently occupying booking over merely reserved
+        if (!existing || (evalState.isCheckedInNow && !existing.isCheckedInNow) || (evalState.isOccupyingNow && !existing.isOccupyingNow)) {
+          seatLiveBookingMap.set(b.seatId, {
+            booking: b,
+            isCheckedInNow: evalState.isCheckedInNow,
+            isOccupyingNow: evalState.isOccupyingNow,
+          });
+        }
+      }
+
+      const lockBySeatId = new Map<string, any>();
+      for (const lock of activeLocks) {
+        if (!lockBySeatId.has(lock.seatId)) {
+          lockBySeatId.set(lock.seatId, lock);
+        }
+      }
+
+      const occupiedSeatCount = seatLiveBookingMap.size;
+      const occupancySeatsCount = Math.max(liveOccupiedCount, occupiedSeatCount);
+      const occupancyRate =
+        effectiveTotalSeats > 0
+          ? Math.min(100, Math.round((occupancySeatsCount / effectiveTotalSeats) * 100))
+          : 0;
 
       const formatSeat = (seat: any) => {
-        const activeBooking = seat.bookings?.[0];
-        const activeLock = seat.seatLocks?.[0];
+        const liveEntry = seatLiveBookingMap.get(seat.id);
+        const activeBooking = liveEntry?.booking || null;
+        const activeLock = lockBySeatId.get(seat.id) || null;
+        const openAtt = activeBooking ? openAttendanceByBookingId.get(activeBooking.id) : null;
+
         let computedStatus = 'AVAILABLE';
         if (!seat.isAvailable) {
           computedStatus = 'MAINTENANCE';
-        } else if (activeBooking?.status === 'CHECKED_IN') {
+        } else if (liveEntry?.isCheckedInNow) {
           computedStatus = 'CHECKED_IN';
-        } else if (activeBooking?.status === 'CONFIRMED' || activeBooking?.status === 'ACTIVE') {
+        } else if (activeBooking) {
           computedStatus = 'BOOKED';
         } else if (activeLock) {
           computedStatus = 'LOCKED';
@@ -226,8 +383,18 @@ export class ManagerController {
           libraryId: seat.libraryId,
           seatZoneId: seat.seatZoneId,
           status: computedStatus,
+          activeBookingId: activeBooking?.id || null,
           activeStudentName: activeBooking?.user?.name || null,
+          activeStudentPhone: activeBooking?.user?.phone || null,
+          activeStudentAvatar: activeBooking?.user?.avatar || null,
           activeBookingCode: activeBooking?.bookingCode || null,
+          activeBookingType: activeBooking?.bookingType || null,
+          activeSlotTime:
+            activeBooking?.startTime && activeBooking?.endTime
+              ? `${activeBooking.startTime} - ${activeBooking.endTime}`
+              : null,
+          activeValidUntil: activeBooking?.validUntil || null,
+          activeAttendanceId: openAtt?.id || null,
         };
       };
 
@@ -245,10 +412,12 @@ export class ManagerController {
           name: manager.name,
           email: manager.email,
           phone: manager.phone,
+          avatar: manager.avatar,
           hasPin: Boolean(manager.securityPin),
         },
         library: {
           ...library,
+          totalSeats: effectiveTotalSeats,
           photos: JSON.parse(library.photos || '[]'),
           facilities: JSON.parse(library.facilities || '[]'),
           seatZones: formattedSeatZones,
@@ -256,16 +425,22 @@ export class ManagerController {
         },
         todayCheckIns,
         recentAttendance: recentAttendanceLogs,
-        activeBookings,
-        allBookings,
+        activeBookings: liveReservedCount,
+        allBookings: rawBookings,
         metrics: {
-          todayRevenue: Math.round(todayRevenue * 100) / 100,
-          currentMonthRevenue: Math.round(currentMonthRevenue * 100) / 100,
+          todayRevenue: Math.round(todayNetEarnings * 100) / 100,
+          todayGrossRevenue: Math.round(todayGrossRevenue * 100) / 100,
+          currentMonthRevenue: Math.round(currentMonthNetEarnings * 100) / 100,
+          currentMonthGrossRevenue: Math.round(currentMonthGrossRevenue * 100) / 100,
+          totalBranchNetEarnings: Math.round(totalBranchNetEarnings * 100) / 100,
+          totalBranchGrossRevenue: Math.round(totalBranchGrossRevenue * 100) / 100,
           currentMonthName: `${monthNames[currentMonth]} ${currentYear}`,
-          totalSeats: totalSeats || library.totalSeats || 0,
-          occupiedSeats: liveOccupiedSeats || 0,
-          occupancyRate: occupancyRate || 0,
-          oldRecords: oldRecords || [],
+          totalSeats: effectiveTotalSeats,
+          onlineSeats: formattedDirectSeats.filter((s) => s.isAvailable !== false).length,
+          occupiedSeats: occupancySeatsCount,
+          occupancyRate,
+          oldRecords,
+          lastUpdatedAt: now.toISOString(),
         },
       });
     } catch (error: any) {
@@ -312,8 +487,8 @@ export class ManagerController {
   }
 
   /**
-   * Get Daily Bookings strictly for the Manager's Assigned Library
-   * (Returns today's daily active bookings only by default)
+   * Get Bookings strictly for the Manager's Assigned Library
+   * scope: 'daily' (today's bookings + valid monthly/yearly passes) | 'all' | 'passes'
    */
   static async getBookings(req: Request, res: Response): Promise<void> {
     try {
@@ -327,24 +502,42 @@ export class ManagerController {
         return;
       }
 
-      const scope = (req.query.scope as string) || 'daily';
-      const todayDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
-      const startOfDay = new Date(todayDateStr + 'T00:00:00.000Z');
+      const scope = (req.query.scope as string) || 'all';
+      const now = new Date();
+      const todayDateStr = getIstDateString(now);
+      const startOfDayIst = new Date(`${todayDateStr}T00:00:00+05:30`);
 
       const whereClause: any = { libraryId: manager.assignedLibraryId };
-      if (scope !== 'all') {
-        // Daily bookings only (today date, created today in IST, or active/checked-in)
+      if (scope === 'daily') {
         whereClause.OR = [
           { date: todayDateStr },
-          { createdAt: { gte: startOfDay } },
-          { status: { in: ['CHECKED_IN', 'ACTIVE'] } },
+          { createdAt: { gte: startOfDayIst } },
+          {
+            AND: [
+              { bookingType: { in: ['MONTHLY', 'YEARLY'] } },
+              { status: { in: ['CONFIRMED', 'CHECKED_IN', 'ACTIVE'] } },
+              { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+            ],
+          },
+          { status: 'CHECKED_IN', isCurrentlyInside: true },
         ];
+      } else if (scope === 'passes') {
+        whereClause.bookingType = { in: ['MONTHLY', 'YEARLY'] };
       }
 
       const bookings = await prisma.booking.findMany({
         where: whereClause,
         include: {
-          user: { select: { id: true, name: true, email: true, phone: true, studentId: true } },
+          user: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phone: true,
+              avatar: true,
+              studentId: true,
+            },
+          },
           seat: { select: { id: true, seatNumber: true, seatType: true } },
           payment: true,
         },
@@ -358,11 +551,155 @@ export class ManagerController {
   }
 
   /**
-   * Get Daily Bookings specifically
+   * Get Daily Bookings specifically (includes active passes valid today)
    */
   static async getDailyBookings(req: Request, res: Response): Promise<void> {
     req.query.scope = 'daily';
     return ManagerController.getBookings(req, res);
+  }
+
+  /**
+   * Dedicated Attendance Register endpoint for Manager's Assigned Library
+   */
+  static async getAttendance(req: Request, res: Response): Promise<void> {
+    try {
+      const manager = await prisma.user.findUnique({
+        where: { id: req.user!.id },
+        select: { assignedLibraryId: true },
+      });
+
+      if (!manager || !manager.assignedLibraryId) {
+        res.status(403).json({ success: false, message: 'No assigned library found.' });
+        return;
+      }
+
+      const libraryId = manager.assignedLibraryId;
+      await autoReconcileExpiredAttendance(libraryId);
+
+      const todayDateStr = getIstDateString();
+      const [attendanceLogs, todayCheckIns] = await Promise.all([
+        prisma.attendance.findMany({
+          where: { libraryId },
+          include: {
+            user: { select: { id: true, name: true, phone: true, email: true, avatar: true } },
+            booking: {
+              select: {
+                id: true,
+                bookingCode: true,
+                bookingType: true,
+                startTime: true,
+                endTime: true,
+                validUntil: true,
+                seat: { select: { seatNumber: true } },
+              },
+            },
+          },
+          orderBy: { checkInTime: 'desc' },
+          take: 200,
+        }),
+        prisma.attendance.count({
+          where: { libraryId, date: todayDateStr },
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        todayDate: todayDateStr,
+        todayCheckIns,
+        attendanceLogs,
+      });
+    } catch (error: any) {
+      res.status(500).json({ success: false, message: 'Failed to fetch attendance logs', error: error.message });
+    }
+  }
+
+  /**
+   * Manager Check-Out / Force Exit a student still inside
+   */
+  static async checkOutAttendance(req: Request, res: Response): Promise<void> {
+    try {
+      const manager = await prisma.user.findUnique({
+        where: { id: req.user!.id },
+        select: { assignedLibraryId: true },
+      });
+
+      if (!manager || !manager.assignedLibraryId) {
+        res.status(403).json({ success: false, message: 'No assigned library found.' });
+        return;
+      }
+
+      const { id } = req.params;
+      const now = new Date();
+
+      // Match either by attendance.id or bookingId (for open attendance)
+      let attendance = await prisma.attendance.findFirst({
+        where: {
+          libraryId: manager.assignedLibraryId,
+          OR: [{ id }, { bookingId: id, checkOutTime: null }],
+        },
+        include: {
+          booking: { select: { id: true, bookingType: true } },
+          user: { select: { name: true } },
+        },
+        orderBy: { checkInTime: 'desc' },
+      });
+
+      if (!attendance) {
+        // Fallback: check if booking exists in manager's library without attendance row
+        const booking = await prisma.booking.findFirst({
+          where: { id, libraryId: manager.assignedLibraryId },
+        });
+        if (!booking) {
+          res.status(404).json({ success: false, message: 'Attendance or booking record not found.' });
+          return;
+        }
+        await prisma.booking.update({
+          where: { id: booking.id },
+          data: {
+            checkOutTime: now,
+            checkOutType: 'MANAGER_MANUAL',
+            isCurrentlyInside: false,
+            ...(booking.bookingType === 'HOURLY' ? { status: 'COMPLETED' } : {}),
+          },
+        });
+        res.json({ success: true, message: 'Student checked out successfully!' });
+        return;
+      }
+
+      const diffMs = now.getTime() - new Date(attendance.checkInTime).getTime();
+      const durationMinutes = Math.max(1, Math.round(diffMs / (1000 * 60)));
+
+      await prisma.attendance.update({
+        where: { id: attendance.id },
+        data: {
+          checkOutTime: now,
+          checkOutType: 'MANAGER_MANUAL',
+          durationMinutes,
+          manualExitNotes: 'Checked out by Branch Manager',
+        },
+      });
+
+      if (attendance.bookingId) {
+        await prisma.booking.update({
+          where: { id: attendance.bookingId },
+          data: {
+            checkOutTime: now,
+            checkOutType: 'MANAGER_MANUAL',
+            isCurrentlyInside: false,
+            ...(attendance.booking?.bookingType === 'HOURLY' ? { status: 'COMPLETED' } : {}),
+          },
+        });
+      }
+
+      res.json({
+        success: true,
+        message: `${attendance.user?.name || 'Student'} checked out cleanly!`,
+        checkOutTime: now,
+        durationMinutes,
+      });
+    } catch (error: any) {
+      res.status(500).json({ success: false, message: 'Failed to check out student', error: error.message });
+    }
   }
 
   /**
@@ -381,7 +718,7 @@ export class ManagerController {
       }
 
       const libraryId = manager.assignedLibraryId;
-      const todayDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
+      const todayDateStr = getIstDateString();
 
       // 1. Fetch past bookings prior to today for this library
       const pastBookings = await prisma.booking.findMany({
@@ -397,10 +734,9 @@ export class ManagerController {
         orderBy: { date: 'desc' },
       });
 
-      // Group past bookings by date
       const dateMap = new Map<string, typeof pastBookings>();
       for (const b of pastBookings) {
-        const bDate = b.date || (b.createdAt ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(b.createdAt)) : '');
+        const bDate = b.date || (b.createdAt ? getIstDateString(new Date(b.createdAt)) : '');
         if (!bDate || bDate >= todayDateStr) continue;
         if (!dateMap.has(bDate)) {
           dateMap.set(bDate, []);
@@ -454,8 +790,7 @@ export class ManagerController {
         console.warn('Auto-archival upsert warning:', upsertErr);
       }
 
-      // 3. Query all archived daily records from database table
-      let archivedRecords = await prisma.archivedDailyBooking.findMany({
+      const archivedRecords = await prisma.archivedDailyBooking.findMany({
         where: { libraryId },
         orderBy: { date: 'desc' },
       });
@@ -487,30 +822,31 @@ export class ManagerController {
           };
         });
       } else {
-        // Fallback directly to dateMap if database records are empty
-        days = Array.from(dateMap.entries()).map(([dateStr, dayBookings]) => {
-          const dayRevenue = dayBookings.reduce(
-            (sum, b) => sum + (b.payment?.amount || b.totalAmount || 0),
-            0
-          );
-          const parsedDate = new Date(dateStr);
-          const formattedDate = !isNaN(parsedDate.getTime())
-            ? parsedDate.toLocaleDateString('en-GB', {
-                day: 'numeric',
-                month: 'short',
-                year: 'numeric',
-              })
-            : dateStr;
+        days = Array.from(dateMap.entries())
+          .map(([dateStr, dayBookings]) => {
+            const dayRevenue = dayBookings.reduce(
+              (sum, b) => sum + (b.payment?.amount || b.totalAmount || 0),
+              0
+            );
+            const parsedDate = new Date(dateStr);
+            const formattedDate = !isNaN(parsedDate.getTime())
+              ? parsedDate.toLocaleDateString('en-GB', {
+                  day: 'numeric',
+                  month: 'short',
+                  year: 'numeric',
+                })
+              : dateStr;
 
-          return {
-            id: `arch-${dateStr}`,
-            date: dateStr,
-            formattedDate,
-            totalBookings: dayBookings.length,
-            totalRevenue: dayRevenue,
-            bookings: dayBookings,
-          };
-        }).sort((a, b) => b.date.localeCompare(a.date));
+            return {
+              id: `arch-${dateStr}`,
+              date: dateStr,
+              formattedDate,
+              totalBookings: dayBookings.length,
+              totalRevenue: dayRevenue,
+              bookings: dayBookings,
+            };
+          })
+          .sort((a, b) => b.date.localeCompare(a.date));
       }
 
       res.json({
@@ -553,6 +889,7 @@ export class ManagerController {
         const parsed = JSON.parse(cleanCode);
         if (parsed.code) cleanCode = parsed.code.trim();
         else if (parsed.bookingCode) cleanCode = parsed.bookingCode.trim();
+        else if (parsed.id) cleanCode = parsed.id.trim();
       } catch (_) {}
 
       const booking = await prisma.booking.findFirst({
@@ -560,7 +897,7 @@ export class ManagerController {
           OR: [{ bookingCode: cleanCode }, { id: cleanCode }],
         },
         include: {
-          user: { select: { id: true, name: true, email: true, phone: true, studentId: true } },
+          user: { select: { id: true, name: true, email: true, phone: true, avatar: true, studentId: true } },
           library: { select: { id: true, name: true, city: true } },
           seat: { select: { id: true, seatNumber: true, seatType: true } },
           payment: true,
@@ -575,7 +912,6 @@ export class ManagerController {
         return;
       }
 
-      // STRICT VALIDATION: Must match manager's assigned library!
       if (booking.libraryId !== manager.assignedLibraryId) {
         res.status(403).json({
           success: false,
@@ -587,8 +923,8 @@ export class ManagerController {
       const now = new Date();
       const isExpired = booking.validUntil ? now > new Date(booking.validUntil) : false;
 
-      // Check today's attendance for this pass
-      const todayDateStr = new Date().toLocaleDateString('en-CA');
+      // Check today's IST attendance for this pass
+      const todayDateStr = getIstDateString(now);
       const todayAttendance = await prisma.attendance.findUnique({
         where: {
           bookingId_date: {
@@ -631,7 +967,7 @@ export class ManagerController {
   }
 
   /**
-   * Check in / Punch Attendance strictly for Manager's Assigned Library
+   * Check in / Punch Attendance strictly for Manager's Assigned Library (IST safe)
    */
   static async checkInBooking(req: Request, res: Response): Promise<void> {
     try {
@@ -674,7 +1010,9 @@ export class ManagerController {
         return;
       }
 
-      const todayDateStr = new Date().toLocaleDateString('en-CA');
+      const now = new Date();
+      const todayDateStr = getIstDateString(now);
+
       const existingAttendance = await prisma.attendance.findUnique({
         where: {
           bookingId_date: {
@@ -694,7 +1032,6 @@ export class ManagerController {
         return;
       }
 
-      const now = new Date();
       const attendance = await prisma.attendance.create({
         data: {
           userId: booking.userId,
@@ -757,7 +1094,6 @@ export class ManagerController {
         orderBy: { createdAt: 'desc' },
       });
 
-      // Group students uniquely
       const studentMap = new Map<string, any>();
       for (const b of bookings) {
         if (!b.user) continue;
